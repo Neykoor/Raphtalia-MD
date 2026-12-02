@@ -25,10 +25,16 @@ const pairingTimeoutMs = 180000
 const maxPairingTries = 3
 const maxLogoutStrikes = 4
 const logoutRetryMs = 20000
+const replacedRetryMs = [60000, 120000, 300000]
+const blockedRetryMs = [600000, 1800000, 3600000]
+const blockedStatuses = new Set([403, 411])
+const stableAfterMs = 120000
 
 const sessionPath = number => join(config.jadibotDir, number)
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+const jitter = delay => Math.round(delay * (0.9 + Math.random() * 0.2))
 
 const isRateLimited = error => typeof baileys.isRateLimitError === 'function' && baileys.isRateLimitError(error)
 
@@ -65,6 +71,7 @@ const release = sub => {
   sub.stopped = true
   clearTimeout(sub.timer)
   clearTimeout(sub.pairTimer)
+  clearTimeout(sub.stableTimer)
   if (subs.get(sub.number) === sub) subs.delete(sub.number)
   stopSocket(sub)
 }
@@ -75,13 +82,14 @@ const drop = async sub => {
 }
 
 const schedule = (sub, hooks, delay) => {
+  clearTimeout(sub.timer)
   sub.timer = setTimeout(() => {
     if (sub.stopped) return
     open(sub, hooks).catch(error => {
       log.error(`Error al reconectar el jadibot ${sub.number}:`, error?.message ?? error)
       if (!sub.stopped) schedule(sub, hooks, retryAfterStopMs)
     })
-  }, delay)
+  }, jitter(delay))
 }
 
 const welcome = sock => {
@@ -96,7 +104,9 @@ const welcome = sock => {
 }
 
 const open = async (sub, hooks) => {
+  const current = (sub.generation = (sub.generation ?? 0) + 1)
   const { state, saveCreds } = await useSafeAuthState(sessionPath(sub.number))
+  if (sub.stopped || current !== sub.generation) return
   const isLinked = () => Boolean(state.creds.registered || state.creds.me)
   const linked = isLinked()
   sub.fresh ??= !linked
@@ -191,6 +201,37 @@ const open = async (sub, hooks) => {
       return
     }
 
+    if (status === DisconnectReason.connectionReplaced) {
+      const strikes = sub.replacedStrikes ?? 0
+
+      if (strikes >= replacedRetryMs.length) {
+        log.warn(`Jadibot ${sub.number} fue abierto en otro lugar ${strikes + 1} veces seguidas, se detuvo para que WhatsApp no lo desvincule. La sesión se conserva`)
+        release(sub)
+        return
+      }
+
+      const delay = replacedRetryMs[strikes]
+      sub.replacedStrikes = strikes + 1
+      log.warn(`Jadibot ${sub.number} fue abierto en otro lugar, reintento ${sub.replacedStrikes}/${replacedRetryMs.length} en ${delay / 1000}s`)
+      sub.online = false
+      clearTimeout(sub.timer)
+      stopSocket(sub)
+      schedule(sub, hooks, delay)
+      return
+    }
+
+    if (blockedStatuses.has(status)) {
+      const strikes = sub.blockedStrikes ?? 0
+      const delay = blockedRetryMs[Math.min(strikes, blockedRetryMs.length - 1)]
+      sub.blockedStrikes = strikes + 1
+      log.warn(`Jadibot ${sub.number} rechazado por WhatsApp (${status}), posible bloqueo temporal. Se reintentará en ${Math.round(delay / 60000)} min`)
+      sub.online = false
+      clearTimeout(sub.timer)
+      stopSocket(sub)
+      schedule(sub, hooks, delay)
+      return
+    }
+
     log.warn(`Jadibot ${sub.number} detenido (${status ?? 'sin código'}). La sesión se conserva, se reintentará en ${retryAfterStopMs / 1000}s`)
     sub.online = false
     clearTimeout(sub.timer)
@@ -248,7 +289,13 @@ const open = async (sub, hooks) => {
 
         clearTimeout(sub.pairTimer)
         sub.online = true
-        sub.strikes = 0
+        clearTimeout(sub.stableTimer)
+        sub.stableTimer = setTimeout(() => {
+          sub.strikes = 0
+          sub.replacedStrikes = 0
+          sub.blockedStrikes = 0
+        }, stableAfterMs)
+        sub.stableTimer.unref?.()
         openedAt = Date.now()
         log.success(`Jadibot ${sub.number} conectado como ${sock.user?.name || sock.user?.id}`)
         if (sub.fresh) {
@@ -260,6 +307,7 @@ const open = async (sub, hooks) => {
 
       if (connection === 'close') {
         sub.online = false
+        clearTimeout(sub.stableTimer)
         const status = lastDisconnect?.error?.output?.statusCode
         if (status === DisconnectReason.restartRequired) return
 
@@ -270,15 +318,30 @@ const open = async (sub, hooks) => {
     })
   }
 
+  stopSocket(sub)
+
   sub.resilient = makeResilientSocket({
     config: socketConfig,
     logger: silent,
     minDelayMs: config.reconnectDelayMs,
     maxDelayMs,
-    shouldReconnect: status => status !== DisconnectReason.loggedOut,
-    onSocket: bind,
-    onStopped: giveUp,
-    onMaxAttemptsReached: () => giveUp(undefined)
+    shouldReconnect: status =>
+      status !== DisconnectReason.loggedOut && status !== DisconnectReason.connectionReplaced && !blockedStatuses.has(status),
+    onSocket: sock => {
+      if (sub.stopped || current !== sub.generation) {
+        try {
+          sock.end(undefined)
+        } catch {}
+        return
+      }
+      bind(sock)
+    },
+    onStopped: status => {
+      if (current === sub.generation) giveUp(status)
+    },
+    onMaxAttemptsReached: () => {
+      if (current === sub.generation) giveUp(undefined)
+    }
   })
 }
 
@@ -342,4 +405,4 @@ export const restoreJadibots = async () => {
   } catch (error) {
     log.error('No se pudieron restaurar los jadibots:', error?.message ?? error)
   }
-                                                                  }
+    }
