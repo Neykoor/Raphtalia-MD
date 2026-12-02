@@ -24,14 +24,34 @@ const retryAfterStopMs = 60000
 const maxPairingTries = 3
 const maxLogoutStrikes = 4
 const logoutRetryMs = 20000
-const replacedRetryMs = 30000
+const replacedRetryMs = [60000, 120000, 300000]
+const blockedRetryMs = [600000, 1800000, 3600000]
+const blockedStatuses = new Set([403, 411])
+const stableAfterMs = 120000
 
 let logoutStrikes = 0
+let replacedStrikes = 0
+let blockedStrikes = 0
 
 let loginChoice = null
 let pluginsReady = false
 let resilient = null
 let hooks = {}
+let generation = 0
+let retryTimer = null
+let stableTimer = null
+
+const jitter = delay => Math.round(delay * (0.9 + Math.random() * 0.2))
+
+const markStable = () => {
+  clearTimeout(stableTimer)
+  stableTimer = setTimeout(() => {
+    logoutStrikes = 0
+    replacedStrikes = 0
+    blockedStrikes = 0
+  }, stableAfterMs)
+  stableTimer.unref?.()
+}
 
 const resolveLogin = async registered => {
   if (registered) return null
@@ -80,15 +100,20 @@ const stopResilient = () => {
     resilient?.stop()
   } catch {}
   resilient = null
+  try {
+    main.sock?.end(undefined)
+  } catch {}
 }
 
 const retryLater = (delay = retryAfterStopMs) => {
-  setTimeout(() => {
+  clearTimeout(retryTimer)
+  retryTimer = setTimeout(() => {
+    retryTimer = null
     connect().catch(error => {
       log.error('Error al reconectar:', error?.message ?? error)
       retryLater()
     })
-  }, delay)
+  }, jitter(delay))
 }
 
 const giveUp = status => {
@@ -111,8 +136,25 @@ const giveUp = status => {
   }
 
   if (status === DisconnectReason.connectionReplaced) {
-    log.error(`La sesión fue abierta en otro lugar. Se reintentará en ${replacedRetryMs / 1000}s`)
-    retryLater(replacedRetryMs)
+    if (replacedStrikes >= replacedRetryMs.length) {
+      log.error(
+        `La sesión fue abierta en otro lugar ${replacedStrikes + 1} veces seguidas. Se detuvo la reconexión automática para que WhatsApp no desvincule el número. Cierra la otra instancia que usa esta sesión y reinicia el bot`
+      )
+      return
+    }
+
+    const delay = replacedRetryMs[replacedStrikes]
+    replacedStrikes += 1
+    log.error(`La sesión fue abierta en otro lugar, reintento ${replacedStrikes}/${replacedRetryMs.length} en ${delay / 1000}s`)
+    retryLater(delay)
+    return
+  }
+
+  if (blockedStatuses.has(status)) {
+    const delay = blockedRetryMs[Math.min(blockedStrikes, blockedRetryMs.length - 1)]
+    blockedStrikes += 1
+    log.error(`WhatsApp rechazó la conexión (${status}), posible bloqueo temporal del número. Se reintentará en ${Math.round(delay / 60000)} min para no empeorarlo`)
+    retryLater(delay)
     return
   }
 
@@ -121,11 +163,14 @@ const giveUp = status => {
 }
 
 const connect = async () => {
+  const current = ++generation
   const { state, saveCreds } = await useSafeAuthState(config.sessionDir)
   const registered = Boolean(state.creds.registered || state.creds.me)
   const login = await resolveLogin(registered)
   const pairing = { requested: false, tries: 0 }
   let openedAt = 0
+
+  if (current !== generation) return
 
   if (registered) hooks.onRegistered?.()
 
@@ -180,12 +225,13 @@ const connect = async () => {
 
       if (connection === 'open') {
         openedAt = Date.now()
-        logoutStrikes = 0
+        markStable()
         log.success(`${config.botName} conectado como ${sock.user?.name || sock.user?.id}`)
         hooks.onOpen?.()
       }
 
       if (connection === 'close') {
+        clearTimeout(stableTimer)
         const status = lastDisconnect?.error?.output?.statusCode
         if (status === DisconnectReason.restartRequired) return
 
@@ -204,10 +250,23 @@ const connect = async () => {
     logger: silent,
     minDelayMs: config.reconnectDelayMs,
     maxDelayMs: maxReconnectDelayMs,
-    shouldReconnect: status => status !== DisconnectReason.loggedOut && status !== DisconnectReason.connectionReplaced,
-    onSocket: bind,
-    onStopped: giveUp,
-    onMaxAttemptsReached: () => giveUp(undefined)
+    shouldReconnect: status =>
+      status !== DisconnectReason.loggedOut && status !== DisconnectReason.connectionReplaced && !blockedStatuses.has(status),
+    onSocket: sock => {
+      if (current !== generation) {
+        try {
+          sock.end(undefined)
+        } catch {}
+        return
+      }
+      bind(sock)
+    },
+    onStopped: status => {
+      if (current === generation) giveUp(status)
+    },
+    onMaxAttemptsReached: () => {
+      if (current === generation) giveUp(undefined)
+    }
   })
 }
 
