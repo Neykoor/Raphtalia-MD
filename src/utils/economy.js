@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import config from '../../config.js'
@@ -7,6 +7,7 @@ import { getUser as getProfile, targetRaw } from './profiles.js'
 import { isEnabled } from './settings.js'
 
 const file = fileURLToPath(new URL('../../data/economy.json', import.meta.url))
+const backupFile = `${file}.pre-global.bak`
 const saveDelayMs = 5000
 
 const cooldownFields = [
@@ -31,6 +32,9 @@ const cooldownFields = [
   'lastApuesta'
 ]
 
+const latestFields = ['lastCmd', ...cooldownFields]
+const statFields = ['health', 'stamina', 'magic']
+
 const blankWallet = () => ({
   coins: 0,
   bank: 0,
@@ -53,20 +57,76 @@ const blankGlobal = () => ({
   lastMonthlyGlobal: 0
 })
 
-const load = () => {
-  try {
-    if (!existsSync(file)) return { chats: {}, users: {} }
-    const parsed = JSON.parse(readFileSync(file, 'utf8'))
-    return {
-      chats: parsed?.chats && typeof parsed.chats === 'object' ? parsed.chats : {},
-      users: parsed?.users && typeof parsed.users === 'object' ? parsed.users : {}
+const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+
+const mergeWallets = list => {
+  const merged = blankWallet()
+  const newest = list.reduce((best, wallet) => ((Number(wallet.lastCmd) || 0) >= (Number(best.lastCmd) || 0) ? wallet : best))
+
+  for (const wallet of list) {
+    merged.coins += Number(wallet.coins) || 0
+    merged.bank += Number(wallet.bank) || 0
+
+    for (const field of latestFields) merged[field] = Math.max(merged[field], Number(wallet[field]) || 0)
+
+    if (isObject(wallet.inventory)) {
+      for (const [id, qty] of Object.entries(wallet.inventory)) {
+        merged.inventory[id] = (merged.inventory[id] || 0) + (Number(qty) || 0)
+      }
     }
+
+    for (const kind of ['weapons', 'tools']) {
+      if (!isObject(wallet[kind])) continue
+      for (const [id, item] of Object.entries(wallet[kind])) {
+        const current = merged[kind][id]
+        if (!current || (Number(item?.durability) || 0) > (Number(current.durability) || 0)) {
+          merged[kind][id] = structuredClone(item)
+        }
+      }
+    }
+  }
+
+  for (const field of statFields) {
+    if (newest[field] !== undefined) merged[field] = newest[field]
+  }
+
+  return merged
+}
+
+const buildWallets = chats => {
+  const grouped = new Map()
+  for (const wallets of Object.values(chats)) {
+    if (!isObject(wallets)) continue
+    for (const [number, wallet] of Object.entries(wallets)) {
+      if (!isObject(wallet)) continue
+      if (!grouped.has(number)) grouped.set(number, [])
+      grouped.get(number).push(wallet)
+    }
+  }
+  return Object.fromEntries([...grouped].map(([number, list]) => [number, mergeWallets(list)]))
+}
+
+const readFileData = () => {
+  try {
+    if (!existsSync(file)) return null
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    return isObject(parsed) ? parsed : null
   } catch {
-    return { chats: {}, users: {} }
+    return null
   }
 }
 
-const data = load()
+const parsed = readFileData()
+const needsMigration = Boolean(parsed) && !isObject(parsed.wallets)
+
+const data = {
+  chats: isObject(parsed?.chats) ? parsed.chats : {},
+  users: isObject(parsed?.users) ? parsed.users : {},
+  wallets: isObject(parsed?.wallets) ? parsed.wallets : {}
+}
+
+if (needsMigration) data.wallets = buildWallets(data.chats)
+
 let timer = null
 
 const flush = () => {
@@ -97,13 +157,21 @@ process.on('exit', () => {
   } catch {}
 })
 
-const walletOf = (chat, number) => {
-  data.chats[chat] ??= {}
-  const current = data.chats[chat][number]
+if (needsMigration) {
+  try {
+    if (!existsSync(backupFile)) copyFileSync(file, backupFile)
+  } catch {}
+  try {
+    flush()
+  } catch {}
+}
+
+const walletOf = (_chat, number) => {
+  const current = data.wallets[number]
   if (!current) {
-    data.chats[chat][number] = blankWallet()
+    data.wallets[number] = blankWallet()
     schedule()
-    return data.chats[chat][number]
+    return data.wallets[number]
   }
   for (const [field, value] of Object.entries(blankWallet())) {
     if (current[field] === undefined) current[field] = value
@@ -133,8 +201,12 @@ export const setChatUser = (chat, number, field, value) => {
   schedule()
 }
 
-export const getChatUsers = chat =>
-  Object.keys(data.chats[chat] ?? {}).map(number => ({ number, ...structuredClone(walletOf(chat, number)) }))
+export const getChatUsers = (_chat, numbers = null) => {
+  const allowed = numbers ? new Set(numbers) : null
+  return Object.keys(data.wallets)
+    .filter(number => !allowed || allowed.has(number))
+    .map(number => ({ number, ...structuredClone(walletOf(null, number)) }))
+}
 
 export const getGlobal = number => structuredClone(globalOf(number))
 
@@ -163,4 +235,4 @@ export const economyGate = async ctx => {
     `ꕥ Los comandos de *Economía* están desactivados en este grupo.\n\nUn *administrador* puede activarlos con el comando:\n» *${ctx.prefix}on economy*`
   )
   return false
-}
+  }
