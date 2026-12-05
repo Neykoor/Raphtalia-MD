@@ -1,4 +1,5 @@
 import { currency as monedas, economyGate, getChatUsers } from '../../utils/economy.js'
+import { jidNumber } from '../../utils/jid.js'
 import { getUser } from '../../utils/profiles.js'
 
 export default {
@@ -10,7 +11,11 @@ export default {
     const { args, prefix, command } = ctx
     try {
       const users = []
-      for (const userData of getChatUsers(ctx.chat).slice(0, 1000)) {
+      const group = await ctx.getGroup()
+      const members = group
+        ? group.participants.flatMap(item => [item.id, item.lid, item.phoneNumber]).filter(Boolean).map(jidNumber)
+        : null
+      for (const userData of getChatUsers(ctx.chat, members)) {
         const total = (userData.coins || 0) + (userData.bank || 0)
         if (total >= 1000) users.push({ ...userData, name: getUser(userData.number)?.name || 'Usuario' })
       }
