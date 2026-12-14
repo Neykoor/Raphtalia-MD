@@ -1,11 +1,43 @@
-import { cap, chain, api, define, deepUrl, getJson, mark, sendVideo, sendWithRetry, usage } from '../../utils/downloads.js'
+import { api, callBtch, cap, define, deepUrl, getJson, mark, sendVideo, sendWithRetry, sleep, urlsByKey, usage } from '../../utils/downloads.js'
 
 const LINK_RE = /instagram\.com\/(p|reel|reels|share|tv|stories)\//i
+
+const cleanLink = link => {
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(link) ? link : `https://${link}`)
+    const path = parsed.pathname.replace(/\/+$/, '')
+    return `https://www.instagram.com${path}/`
+  } catch {
+    return link
+  }
+}
+
+const describe = error => error?.status ? `HTTP ${error.status}` : error?.message || String(error)
+
+const run = async providers => {
+  const errors = []
+  for (const [name, provider] of providers) {
+    try {
+      const result = await provider()
+      if (result) return result
+      errors.push(`${name}: sin resultado`)
+    } catch (error) {
+      errors.push(`${name}: ${describe(error)}`)
+    }
+    await sleep(300)
+  }
+  throw new Error(errors.join(' | '))
+}
 
 const providers = url => {
   const encoded = encodeURIComponent(url)
   return [
-    async () => {
+    ['btch', async () => {
+      const data = await callBtch('igdl', url)
+      const found = urlsByKey(data, ['url', 'download', 'dl'])[0]
+      return found ? { type: /\.mp4|video/i.test(found) ? 'video' : 'image', url: found } : null
+    }],
+    ['ootaizumi', async () => {
       const res = await getJson(`${api('ootaizumi').url}/downloader/instagram/v1?url=${encoded}`)
       const media = res?.status && res.result?.media?.[0]
       if (!media?.url) return null
@@ -18,14 +50,14 @@ const providers = url => {
         views: meta.views || null,
         duration: meta.duration ? `${Math.round(meta.duration)}s` : null
       }
-    },
-    async () => {
+    }],
+    ['delirius', async () => {
       const res = await getJson(`${api('delirius').url}/download/instagram?url=${encoded}`)
       const media = res?.status && res.data?.[0]
       if (!media?.url) return null
       return { type: media.type || (media.url.includes('.mp4') ? 'video' : 'image'), url: media.url }
-    },
-    async () => {
+    }],
+    ['zenzxz', async () => {
       const res = await getJson(`${api('zenzxz').url}/download/instagram?url=${encoded}`)
       if (!res?.status || !res.result?.url) return null
       return {
@@ -34,12 +66,12 @@ const providers = url => {
         author: res.result.username || null,
         caption: res.result.caption || null
       }
-    },
-    async () => {
+    }],
+    ['siputzx', async () => {
       const res = await getJson(`${api('siputzx').url}/api/d/igdl?url=${encoded}`)
       const found = deepUrl(res, ['url', 'download', 'dl'])
       return found ? { type: /\.mp4|video/i.test(found) ? 'video' : 'image', url: found } : null
-    }
+    }]
   ]
 }
 
@@ -53,7 +85,7 @@ export default define({
     if (!LINK_RE.test(link)) return ctx.reply('ꕥ El enlace no parece *válido*. Asegúrate de que sea de *Instagram*.')
 
     await mark(ctx, '🕒')
-    const data = await chain(providers(link))
+    const data = await run(providers(cleanLink(link)))
     if (!data) {
       await mark(ctx, '✖️')
       return ctx.reply('ꕥ No se pudo obtener el contenido.')
@@ -74,3 +106,4 @@ export default define({
     return mark(ctx, '✔️')
   }
 })
+ 
