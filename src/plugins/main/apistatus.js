@@ -10,6 +10,7 @@ const cfg = name => String(config.downloads?.[name] ?? '').replace(/\/+$/, '')
 const SOURCES = {
   lempi: () => cfg('lempi') || 'https://api.lempi.lat',
   anabot: () => 'https://anabot.my.id',
+  njabulo: () => 'https://njabulo-ai.vercel.app',
   ytdl: () => String(config.downloads?.ytdl?.url ?? '').replace(/\/+$/, ''),
   ootaizumi: () => cfg('ootaizumi') || 'https://api.ootaizumi.web.id',
   delirius: () => cfg('delirius') || 'https://api.delirius.online',
@@ -26,7 +27,7 @@ const SOURCES = {
 }
 
 const COMMANDS = [
-  { label: 'YouTube', cmds: ['play', 'play2', 'ytmp3', 'ytmp4'], sources: ['lempi', 'anabot', 'ytdl'] },
+  { label: 'YouTube', cmds: ['play', 'play2', 'ytmp3', 'ytmp4'], sources: ['njabulo', 'lempi', 'anabot', 'ytdl'] },
   { label: 'Instagram', cmds: ['instagram', 'ig', 'reel'], sources: ['ootaizumi', 'delirius', 'zenzxz', 'siputzx'] },
   { label: 'Facebook', cmds: ['facebook', 'fb'], sources: ['delirius', 'zenzxz', 'siputzx'] },
   { label: 'Twitter/X', cmds: ['twitter', 'x', 'tw'], sources: ['delirius', 'zenzxz', 'siputzx'] },
