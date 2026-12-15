@@ -12,6 +12,8 @@ const YTDLP_TIMEOUT_MS = settings.ytdlpTimeoutMs ?? 45000
 const AUDIO_MAX_BYTES = 120 * 1024 * 1024
 const COOLDOWN_MS = 5 * 60 * 1000
 const LINK_KEYS = ['dl', 'download', 'downloadUrl', 'download_url', 'link', 'url']
+const NJABULO_KEYS = ['download_url', 'downloadUrl', 'download', 'dl', 'link', 'mp3', 'audio', 'url']
+const NJABULO_URL = 'https://njabulo-ai.vercel.app/api/ytmp3'
 const BLOCKED_LINK = /(youtube\.com|youtu\.be|ytimg\.com)\//i
 const IMAGE_LINK = /\.(jpe?g|png|webp)(\?|$)/i
 
@@ -94,19 +96,19 @@ export const fetchMedia = async (kind, url) => {
   return result
 }
 
-const withTimeout = (name, promise) => {
+const withTimeout = (name, promise, ms = PROVIDER_TIMEOUT_MS) => {
   let timer
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${name}: tiempo agotado`)), PROVIDER_TIMEOUT_MS)
+    timer = setTimeout(() => reject(new Error(`${name}: tiempo agotado`)), ms)
   })
   promise.catch(() => {})
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
-const guarded = (name, run) => async () => {
+const guarded = (name, run, ms) => async () => {
   if (Date.now() < (cooldowns.get(name) || 0)) throw new Error(`${name}: deshabilitado temporalmente (fallos recientes)`)
   try {
-    return await withTimeout(name, run())
+    return await withTimeout(name, run(), ms)
   } catch (error) {
     cooldowns.set(name, Date.now() + COOLDOWN_MS)
     throw new Error(`${name}: ${describe(error).replace(`${name}: `, '')}`)
@@ -202,6 +204,14 @@ const anabot = query =>
     if (!result?.success || !result.urls) throw new Error('sin resultado')
     return { url: result.urls, meta: { title: result.metadata?.title } }
   })
+
+const njabulo = url =>
+  guarded('njabulo', async () => {
+    const json = await getJson(`${NJABULO_URL}?${new URLSearchParams({ q: url })}`, { timeout: 60000 })
+    const found = urlsByKey(json, NJABULO_KEYS).filter(link => !BLOCKED_LINK.test(link) && !IMAGE_LINK.test(link))
+    if (!found.length) throw new Error(`sin enlace: ${JSON.stringify(json).slice(0, 110)}`)
+    return { url: found[0], alts: found.slice(1), meta: { title: json?.title || json?.result?.title || null } }
+  }, 70000)
 
 const sniffAudio = buffer => {
   const head = buffer.subarray(0, 12)
@@ -303,7 +313,7 @@ export const fetchAudio = async (url, title) => {
 
   try {
     return await Promise.any(
-      [vredenLib(url), btchLib(url), anabot(title || url)].map(async run => {
+      [njabulo(url), vredenLib(url), btchLib(url), anabot(title || url)].map(async run => {
         const result = await attempt(run)
         if (!result) throw new Error('sin resultado')
         return result
